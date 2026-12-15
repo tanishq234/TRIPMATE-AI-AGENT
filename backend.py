@@ -50,7 +50,7 @@ if not GROQ_API_KEY:
 #LLM
 
 llm = ChatGroq(
-    model="meta-llama/llama-prompt-guard-2-22m",
+    model="openai/gpt-oss-20b",
     api_key=GROQ_API_KEY,
 )
 
@@ -61,8 +61,8 @@ llm = ChatGroq(
 class TravelState(TypedDict):
     messages: Annotated[list[AnyMessage], operator.add]
     user_input: str
-    flight_data: str
-    hotel_data: str
+    flight_results: str
+    hotel_results: str
     itinerary: str
     llm_calls: int
 
@@ -71,10 +71,10 @@ class TravelState(TypedDict):
 
 def flight_agent(state: TravelState) -> TravelState:
     query = state["user_input"]
-    flight_data = search_flights(query)
+    flight_results = search_flights(query)
 
     return {
-        "flight_data": flight_data,
+        "flight_results": flight_results,
         "messages": [
             AIMessage(content="Flight results fetched.")
         ],
@@ -85,7 +85,7 @@ def flight_agent(state: TravelState) -> TravelState:
 #Hotel Agent
 
 def hotel_agent(state: TravelState):
-    query = f"Best hotels for {state['user_query']}"
+    query = f"Best hotels for {state['user_input']}"
     hotels_results = tavily_search(query)
 
     return {
@@ -103,7 +103,7 @@ def itinerary_agent(state: TravelState):
 create a complete travel ininerary.
 
 User Query:
-{state['user_query']}
+{state['user_input']}
 
 Flight Results:
 {state['flight_results']}
@@ -134,7 +134,7 @@ def final_agent(state: TravelState):
 Generate the final travel response for the user.
 
 User Request:
-{state['user_query']}
+{state['user_input']}
 
 Flights:
 {state['flight_results']}
@@ -173,3 +173,72 @@ Important:
     }
 
 
+#Build Graph
+
+graph = StateGraph(TravelState)
+
+graph.add_node("flight_agent", flight_agent)
+graph.add_node("hotel_agent", hotel_agent)
+graph.add_node("itinerary_agent", itinerary_agent)
+graph.add_node("final_agent", final_agent)
+
+graph.add_edge(START, "flight_agent")
+graph.add_edge("flight_agent", "hotel_agent")
+graph.add_edge("hotel_agent", "itinerary_agent")
+graph.add_edge("itinerary_agent", "final_agent")
+graph.add_edge("final_agent", END)
+
+
+
+#PostgreSQL Checkpointer
+
+DATABASE_URL = get_database_url()
+
+_conn = psycopg.connect(
+    DATABASE_URL, 
+    row_factory=dict_row,
+    autocommit=True,
+    )
+
+checkpointer = PostgresSaver(_conn)
+checkpointer.setup()
+
+travel_graph = graph.compile(checkpointer=checkpointer)
+
+
+#Function for fastapi
+
+def run_travel_agent(user_input: str, thread_id: str | None = None) :
+    if thread_id is None:
+        thread_id = f"user_{uuid.uuid4().hex}"
+
+    config = {
+        "configurable": {
+            "thread_id": thread_id        
+        }
+    }
+
+    result = travel_graph.invoke(
+        {
+            "messages": [
+                HumanMessage(content=user_input)
+            ],
+            "user_input": user_input,
+            "flight_results": "",
+            "hotel_results": "",
+            "itinerary": "",
+            "llm_calls": 0
+        },
+        config=config
+    )
+
+    final_answer = result["messages"][-1].content
+
+    return {
+        "thread_id": thread_id,
+        "answer": final_answer,
+        "flight_results": result.get("flight_results", ""),
+        "hotel_results": result.get("hotel_results", ""),
+        "itinerary": result.get("itinerary", ""),
+        "llm_calls": result.get("llm_calls", 0)
+    }
